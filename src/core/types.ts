@@ -34,6 +34,7 @@ export const SCHEMA_LIMITS = {
   MAX_COLUMNS_PER_TABLE: 1000,
   MAX_RELATIONSHIPS: 2000,
   MAX_SNAPSHOTS: 100,
+  MAX_SNAPSHOT_NAME_LENGTH: 200,
 } as const;
 
 export interface CoreOperationResult<T = unknown> {

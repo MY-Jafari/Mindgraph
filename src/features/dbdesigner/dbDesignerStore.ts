@@ -248,9 +248,12 @@ export const useDBDesignerStore = create<DBDesignerState>((set, get) => ({
     const res = fn(currentContent);
     const updatedSnapshots = [...snapshots];
     if (res.snapshotName) {
+      const trimmedName = res.snapshotName.trim();
+      const safeName =
+        trimmedName.length > 200 ? `${trimmedName.slice(0, 197)}...` : trimmedName;
       updatedSnapshots.push({
         id: `snap-${Date.now()}`,
-        name: res.snapshotName,
+        name: safeName,
         timestamp: new Date().toISOString(),
         tables: JSON.parse(JSON.stringify(res.tables)),
         relationships: JSON.parse(JSON.stringify(res.relationships)),

@@ -1,9 +1,10 @@
 import JSZip from 'jszip';
 import { z } from 'zod';
 import { db } from '@/shared/db';
-import type { Project, RecentProjectMeta } from '@/features/projects/types';
+import type { Project, RecentProjectMeta, DBSchemaContent } from '@/features/projects/types';
 import type { FileBlobRecord, LinkPreviewRecord, AppSettingRecord } from '@/shared/db';
 import { cloneProjectWithNewIds } from '@/features/projects/cloneProject';
+import { extractProjectBlobIds } from '@/features/projects/projectBlobs';
 import type { ConflictResolution } from '@/features/projects/projectStore';
 import {
   migrateProject,
@@ -90,11 +91,18 @@ function isHttpUrl(value: string | undefined): boolean {
   }
 }
 
+export interface ConflictItemSummary {
+  projectId: string;
+  projectName: string;
+}
+
 export type ConflictResolver = (conflict: {
   projectId: string;
   projectName: string;
   existingUpdatedAt?: string;
   incomingUpdatedAt?: string;
+  conflictCount?: number;
+  conflicts?: ConflictItemSummary[];
 }) => Promise<ConflictResolution>;
 
 export interface ZipBackupManifest {
@@ -110,75 +118,45 @@ export interface ZipBackupManifest {
   };
 }
 
-/**
- * Creates and downloads a complete ZIP archive backup of all Mindgraph data
- */
-export async function exportFullZipBackup(): Promise<Blob> {
-  const zip = new JSZip();
-
-  const [projects, recentProjects, settings, fileBlobs, linkPreviews] = await Promise.all([
-    db.projects.toArray(),
-    db.recentProjects.toArray(),
-    db.settings.toArray(),
-    db.fileBlobs.toArray(),
-    db.linkPreviews.toArray(),
-  ]);
-
-  const allDocuments = projects.flatMap((p) => p.documents || []);
-
-  const manifest: ZipBackupManifest = {
-    appName: 'Mindgraph',
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    stats: {
-      projects: projects.length,
-      documents: allDocuments.length,
-      blobs: fileBlobs.length,
-      settings: settings.length,
-      linkPreviews: linkPreviews.length,
-    },
-  };
-
-  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
-  zip.file('projects.json', JSON.stringify(projects, null, 2));
-  zip.file('documents.json', JSON.stringify(allDocuments, null, 2));
-  zip.file('recentProjects.json', JSON.stringify(recentProjects, null, 2));
-  zip.file('settings.json', JSON.stringify(settings, null, 2));
-  zip.file('linkPreviews.json', JSON.stringify(linkPreviews, null, 2));
-
-  // Store binary blobs with their metadata
-  const blobsFolder = zip.folder('blobs');
-  const blobMetadata: Array<Omit<FileBlobRecord, 'data'>> = [];
-
-  if (blobsFolder) {
-    for (const blobRecord of fileBlobs) {
-      blobMetadata.push({
-        id: blobRecord.id,
-        name: blobRecord.name,
-        mimeType: blobRecord.mimeType,
-        size: blobRecord.size,
-        createdAt: blobRecord.createdAt,
-      });
-      blobsFolder.file(`${blobRecord.id}`, blobRecord.data);
-    }
-    blobsFolder.file('manifest.json', JSON.stringify(blobMetadata, null, 2));
-  }
-
-  const zipBlob = await zip.generateAsync({ type: 'blob' });
-  return zipBlob;
+export interface ZipBackupOptions {
+  /** If provided, only export/restore the projects matching these IDs. */
+  projectIds?: string[];
+  /** Defaults to true for full backup/restore, false for selective project backup/restore. */
+  includeSettings?: boolean;
+  /** Defaults to true for full backup/restore, false for selective project backup/restore. */
+  includeLinkPreviews?: boolean;
 }
 
-/**
- * Restores all application data from a Mindgraph backup ZIP with conflict resolution support.
- */
-export async function restoreFullZipBackup(
-  file: File | Blob,
-  onConflict?: ConflictResolver
-): Promise<{
-  projectsCount: number;
-  documentsCount: number;
+export interface ZipBackupProjectSummary {
+  id: string;
+  name: string;
+  description: string;
+  updatedAt: string;
+  documentCount: number;
+  documentTypes: Array<'mindtree' | 'dbschema'>;
+  tableCount: number;
+  snapshotCount: number;
+  existsLocally: boolean;
+  existingUpdatedAt?: string;
+}
+
+export interface ZipBackupInspection {
+  manifest: z.infer<typeof ManifestSchema>;
+  projects: ZipBackupProjectSummary[];
   blobsCount: number;
-}> {
+  settingsCount: number;
+  linkPreviewsCount: number;
+}
+
+interface ParsedZipArchive {
+  zip: JSZip;
+  manifest: z.infer<typeof ManifestSchema>;
+  validatedProjects: Project[];
+  rawSettings: unknown[];
+  rawLinkPreviews: unknown[];
+}
+
+async function parseAndValidateZipArchive(file: File | Blob): Promise<ParsedZipArchive> {
   if (file.size > MAX_BACKUP_BYTES) {
     throw new Error('Invalid backup: archive exceeds the 512MB limit');
   }
@@ -201,7 +179,6 @@ export async function restoreFullZipBackup(
   } catch {
     throw new Error('Unsupported or corrupt backup manifest');
   }
-  void manifest;
 
   const projectsText = await zip.file('projects.json')?.async('text');
   const documentsText = await zip.file('documents.json')?.async('text');
@@ -254,10 +231,199 @@ export async function restoreFullZipBackup(
     seenProjectIds.add(project.id);
   }
 
-  // Check and resolve conflicts for each project
-  const finalProjects: Project[] = [];
+  return {
+    zip,
+    manifest,
+    validatedProjects,
+    rawSettings,
+    rawLinkPreviews,
+  };
+}
 
-  for (const proj of validatedProjects) {
+/**
+ * Inspects a Mindgraph backup ZIP archive without writing anything to storage,
+ * allowing users to choose a single project to restore.
+ */
+export async function inspectZipBackup(file: File | Blob): Promise<ZipBackupInspection> {
+  const { zip, manifest, validatedProjects, rawSettings, rawLinkPreviews } =
+    await parseAndValidateZipArchive(file);
+
+  const projects: ZipBackupProjectSummary[] = [];
+  for (const project of validatedProjects) {
+    let existing: Project | undefined;
+    try {
+      existing = await db.projects.get(project.id);
+    } catch {
+      // Ignore DB lookup errors in non-browser/test environments
+    }
+
+    let tableCount = 0;
+    let snapshotCount = 0;
+    for (const doc of project.documents) {
+      if (doc.type === 'dbschema') {
+        const content = doc.content as DBSchemaContent;
+        tableCount += content.tables?.length || 0;
+        snapshotCount += content.snapshots?.length || 0;
+      }
+    }
+
+    projects.push({
+      id: project.id,
+      name: project.name,
+      description: project.description,
+      updatedAt: project.updatedAt,
+      documentCount: project.documents.length,
+      documentTypes: Array.from(new Set(project.documents.map((d) => d.type))),
+      tableCount,
+      snapshotCount,
+      existsLocally: Boolean(existing),
+      existingUpdatedAt: existing?.updatedAt,
+    });
+  }
+
+  let blobsCount = 0;
+  const blobManifestFile = zip.folder('blobs')?.file('manifest.json');
+  if (blobManifestFile) {
+    try {
+      const parsed = JSON.parse(await blobManifestFile.async('text'));
+      if (Array.isArray(parsed)) blobsCount = parsed.length;
+    } catch {
+      blobsCount = 0;
+    }
+  }
+
+  return {
+    manifest,
+    projects,
+    blobsCount,
+    settingsCount: rawSettings.length,
+    linkPreviewsCount: rawLinkPreviews.length,
+  };
+}
+
+/**
+ * Creates a complete or single-project ZIP archive backup of Mindgraph data.
+ */
+export async function exportFullZipBackup(options?: ZipBackupOptions): Promise<Blob> {
+  const zip = new JSZip();
+  const isSelective = Boolean(options?.projectIds && options.projectIds.length > 0);
+  const selectedIdSet = isSelective ? new Set(options!.projectIds!) : null;
+  const includeSettings = options?.includeSettings ?? !isSelective;
+  const includeLinkPreviews = options?.includeLinkPreviews ?? !isSelective;
+
+  const [allProjects, allRecentProjects, allSettings, allFileBlobs, allLinkPreviews] =
+    await Promise.all([
+      db.projects.toArray(),
+      db.recentProjects.toArray(),
+      includeSettings ? db.settings.toArray() : Promise.resolve([]),
+      db.fileBlobs.toArray(),
+      includeLinkPreviews ? db.linkPreviews.toArray() : Promise.resolve([]),
+    ]);
+
+  const projects = selectedIdSet
+    ? allProjects.filter((p) => selectedIdSet.has(p.id))
+    : allProjects;
+
+  if (selectedIdSet && projects.length === 0) {
+    throw new Error('Selected project was not found in local storage.');
+  }
+
+  const recentProjects = selectedIdSet
+    ? allRecentProjects.filter((r) => selectedIdSet.has(r.id))
+    : allRecentProjects;
+
+  let fileBlobs = allFileBlobs;
+  if (selectedIdSet) {
+    const referencedBlobIds = new Set<string>();
+    for (const proj of projects) {
+      for (const blobId of extractProjectBlobIds(proj)) {
+        referencedBlobIds.add(blobId);
+      }
+    }
+    fileBlobs = allFileBlobs.filter((b) => referencedBlobIds.has(b.id));
+  }
+
+  const settings = allSettings;
+  const linkPreviews = allLinkPreviews;
+  const allDocuments = projects.flatMap((p) => p.documents || []);
+
+  const manifest: ZipBackupManifest = {
+    appName: 'Mindgraph',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    stats: {
+      projects: projects.length,
+      documents: allDocuments.length,
+      blobs: fileBlobs.length,
+      settings: settings.length,
+      linkPreviews: linkPreviews.length,
+    },
+  };
+
+  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+  zip.file('projects.json', JSON.stringify(projects, null, 2));
+  zip.file('documents.json', JSON.stringify(allDocuments, null, 2));
+  zip.file('recentProjects.json', JSON.stringify(recentProjects, null, 2));
+  zip.file('settings.json', JSON.stringify(settings, null, 2));
+  zip.file('linkPreviews.json', JSON.stringify(linkPreviews, null, 2));
+
+  // Store binary blobs with their metadata
+  const blobsFolder = zip.folder('blobs');
+  const blobMetadata: Array<Omit<FileBlobRecord, 'data'>> = [];
+
+  if (blobsFolder) {
+    for (const blobRecord of fileBlobs) {
+      blobMetadata.push({
+        id: blobRecord.id,
+        name: blobRecord.name,
+        mimeType: blobRecord.mimeType,
+        size: blobRecord.size,
+        createdAt: blobRecord.createdAt,
+      });
+      blobsFolder.file(`${blobRecord.id}`, blobRecord.data);
+    }
+    blobsFolder.file('manifest.json', JSON.stringify(blobMetadata, null, 2));
+  }
+
+  const zipBlob = await zip.generateAsync({ type: 'blob' });
+  return zipBlob;
+}
+
+/**
+ * Restores all or selected projects from a Mindgraph backup ZIP.
+ * When multiple projects conflict with existing local projects, prompts the user
+ * ONLY ONCE and applies that choice across all conflicting projects.
+ */
+export async function restoreFullZipBackup(
+  file: File | Blob,
+  onConflict?: ConflictResolver,
+  options?: ZipBackupOptions
+): Promise<{
+  projectsCount: number;
+  documentsCount: number;
+  blobsCount: number;
+}> {
+  const { zip, validatedProjects, rawSettings, rawLinkPreviews } =
+    await parseAndValidateZipArchive(file);
+
+  const isSelective = Boolean(options?.projectIds && options.projectIds.length > 0);
+  const selectedIdSet = isSelective ? new Set(options!.projectIds!) : null;
+  const includeSettings = options?.includeSettings ?? !isSelective;
+  const includeLinkPreviews = options?.includeLinkPreviews ?? !isSelective;
+
+  const targetProjects = selectedIdSet
+    ? validatedProjects.filter((p) => selectedIdSet.has(p.id))
+    : validatedProjects;
+
+  if (selectedIdSet && targetProjects.length === 0) {
+    throw new Error('Selected project was not found in the backup archive.');
+  }
+
+  // Detect all conflicts upfront so we ask the user ONLY ONCE for the whole restore.
+  const conflicts: Array<{ project: Project; existing: Project }> = [];
+  const nonConflicting: Project[] = [];
+
+  for (const proj of targetProjects) {
     let existing: Project | undefined;
     try {
       existing = await db.projects.get(proj.id);
@@ -266,22 +432,36 @@ export async function restoreFullZipBackup(
     }
 
     if (existing && onConflict) {
-      const resolution = await onConflict({
-        projectId: proj.id,
-        projectName: proj.name,
-        existingUpdatedAt: existing.updatedAt,
-        incomingUpdatedAt: proj.updatedAt,
-      });
+      conflicts.push({ project: proj, existing });
+    } else {
+      nonConflicting.push(proj);
+    }
+  }
 
+  const finalProjects: Project[] = [...nonConflicting];
+
+  if (conflicts.length > 0 && onConflict) {
+    const first = conflicts[0];
+    const resolution = await onConflict({
+      projectId: first.project.id,
+      projectName: first.project.name,
+      existingUpdatedAt: first.existing.updatedAt,
+      incomingUpdatedAt: first.project.updatedAt,
+      conflictCount: conflicts.length,
+      conflicts: conflicts.map((c) => ({
+        projectId: c.project.id,
+        projectName: c.project.name,
+      })),
+    });
+
+    for (const { project } of conflicts) {
       if (resolution === 'keep-local') {
         continue;
       } else if (resolution === 'replace') {
-        finalProjects.push(proj);
+        finalProjects.push(project);
       } else if (resolution === 'import-as-copy') {
-        finalProjects.push(cloneProjectWithNewIds(proj));
+        finalProjects.push(cloneProjectWithNewIds(project));
       }
-    } else {
-      finalProjects.push(proj);
     }
   }
 
@@ -295,43 +475,57 @@ export async function restoreFullZipBackup(
   }));
 
   const settings: AppSettingRecord[] = [];
-  for (const raw of rawSettings) {
-    const parsedSetting = SettingSchema.safeParse(raw);
-    if (!parsedSetting.success) continue;
-    if (parsedSetting.data.key !== 'app_settings') continue;
-    const parsedValue = AppSettingsSchema.safeParse(parsedSetting.data.value);
-    if (!parsedValue.success) continue;
-    // Never let an untrusted archive redirect link-preview requests to an
-    // arbitrary host. Other preferences are safe to restore.
-    settings.push({
-      key: 'app_settings',
-      value: {
-        ...parsedValue.data,
-        linkPreviewProviderUrl: 'https://api.microlink.io/?url=',
-      },
-    });
+  if (includeSettings) {
+    for (const raw of rawSettings) {
+      const parsedSetting = SettingSchema.safeParse(raw);
+      if (!parsedSetting.success) continue;
+      if (parsedSetting.data.key !== 'app_settings') continue;
+      const parsedValue = AppSettingsSchema.safeParse(parsedSetting.data.value);
+      if (!parsedValue.success) continue;
+      // Never let an untrusted archive redirect link-preview requests to an
+      // arbitrary host. Other preferences are safe to restore.
+      settings.push({
+        key: 'app_settings',
+        value: {
+          ...parsedValue.data,
+          linkPreviewProviderUrl: 'https://api.microlink.io/?url=',
+        },
+      });
+    }
   }
 
   const linkPreviews: LinkPreviewRecord[] = [];
-  for (const raw of rawLinkPreviews) {
-    const parsedPreview = LinkPreviewSchema.safeParse(raw);
-    if (!parsedPreview.success) continue;
-    if (
-      !isHttpUrl(parsedPreview.data.url) ||
-      !isHttpUrl(parsedPreview.data.image) ||
-      !isHttpUrl(parsedPreview.data.favicon)
-    ) {
-      continue;
+  if (includeLinkPreviews) {
+    for (const raw of rawLinkPreviews) {
+      const parsedPreview = LinkPreviewSchema.safeParse(raw);
+      if (!parsedPreview.success) continue;
+      if (
+        !isHttpUrl(parsedPreview.data.url) ||
+        !isHttpUrl(parsedPreview.data.image) ||
+        !isHttpUrl(parsedPreview.data.favicon)
+      ) {
+        continue;
+      }
+      linkPreviews.push(parsedPreview.data);
     }
-    linkPreviews.push(parsedPreview.data);
   }
 
-  // Parse blobs
+  // Parse blobs (for selective restore, only restore blobs referenced by restored projects)
+  let allowedBlobIds: Set<string> | null = null;
+  if (isSelective) {
+    allowedBlobIds = new Set<string>();
+    for (const proj of finalProjects) {
+      for (const blobId of extractProjectBlobIds(proj)) {
+        allowedBlobIds.add(blobId);
+      }
+    }
+  }
+
   const blobsFolder = zip.folder('blobs');
   const blobsToRestore: FileBlobRecord[] = [];
   let totalBlobBytes = 0;
 
-  if (blobsFolder) {
+  if (blobsFolder && (allowedBlobIds === null || allowedBlobIds.size > 0)) {
     const blobManifestFile = blobsFolder.file('manifest.json');
     if (blobManifestFile) {
       const blobManifestText = await blobManifestFile.async('text');
@@ -341,6 +535,7 @@ export async function restoreFullZipBackup(
       }
 
       for (const meta of parsedMetadata.data) {
+        if (allowedBlobIds !== null && !allowedBlobIds.has(meta.id)) continue;
         const fileInZip = blobsFolder.file(meta.id);
         if (!fileInZip) continue;
         const blobData = await fileInZip.async('blob');

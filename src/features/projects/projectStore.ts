@@ -47,6 +47,8 @@ export interface ConflictDialogState {
   projectId: string;
   existingUpdatedAt?: string;
   incomingUpdatedAt?: string;
+  conflictCount?: number;
+  conflicts?: Array<{ projectId: string; projectName: string }>;
   resolve: ((choice: ConflictResolution) => void) | null;
 }
 
@@ -70,8 +72,11 @@ interface ProjectState {
     projectId: string;
     existingUpdatedAt?: string;
     incomingUpdatedAt?: string;
+    conflictCount?: number;
+    conflicts?: Array<{ projectId: string; projectName: string }>;
   }) => Promise<ConflictResolution>;
   closeConflictDialog: (choice: ConflictResolution) => void;
+  refreshRecentProjects: () => Promise<void>;
 
   // Actions
   initialize: () => Promise<void>;
@@ -238,6 +243,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
           projectId: params.projectId,
           existingUpdatedAt: params.existingUpdatedAt,
           incomingUpdatedAt: params.incomingUpdatedAt,
+          conflictCount: params.conflictCount,
+          conflicts: params.conflicts,
           resolve,
         },
       });
@@ -254,9 +261,20 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         isOpen: false,
         projectName: '',
         projectId: '',
+        conflictCount: undefined,
+        conflicts: undefined,
         resolve: null,
       },
     });
+  },
+
+  refreshRecentProjects: async () => {
+    try {
+      const recents = await db.recentProjects.orderBy('updatedAt').reverse().limit(10).toArray();
+      set({ recentProjects: recents });
+    } catch (err: unknown) {
+      console.error('Failed to refresh recent projects:', err);
+    }
   },
 
   initialize: async () => {

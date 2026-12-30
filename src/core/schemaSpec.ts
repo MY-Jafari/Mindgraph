@@ -24,6 +24,11 @@ function uid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 }
 
+function normalizeDefaultValue(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  return typeof value === 'string' ? value : String(value);
+}
+
 function getValidTypeSet(dialect: SQLDialect): Set<string> {
   const categories = DIALECT_TYPES[dialect] || [];
   const set = new Set<string>();
@@ -341,11 +346,13 @@ export function applySchemaSpec(
         if (colSpec.unique !== undefined) col.isUnique = colSpec.unique;
         if (colSpec.nullable !== undefined) col.isNullable = colSpec.nullable;
         if (colSpec.autoIncrement !== undefined) col.isAutoIncrement = colSpec.autoIncrement;
-        if (colSpec.default !== undefined) col.defaultValue = colSpec.default;
+        const normalizedDefault = normalizeDefaultValue(colSpec.default);
+        if (normalizedDefault !== undefined) col.defaultValue = normalizedDefault;
         if (colSpec.comment !== undefined) col.comment = colSpec.comment;
         if (colSpec.check !== undefined) col.checkConstraint = colSpec.check;
       } else {
         summary.columnsAdded++;
+        const normalizedDefault = normalizeDefaultValue(colSpec.default);
         const newCol: DBColumn = {
           id: uid('col'),
           name: colSpec.name,
@@ -355,7 +362,7 @@ export function applySchemaSpec(
           isUnique: colSpec.unique ?? false,
           isNullable: colSpec.nullable ?? true,
           isAutoIncrement: colSpec.autoIncrement ?? false,
-          defaultValue: colSpec.default ?? '',
+          defaultValue: normalizedDefault ?? '',
           comment: colSpec.comment ?? '',
           checkConstraint: colSpec.check ?? '',
         };

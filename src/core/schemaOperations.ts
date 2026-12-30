@@ -781,9 +781,15 @@ export function coreSaveSnapshot(
     };
   }
 
+  const rawName = name?.trim() || `v${current.snapshots.length + 1} Snapshot`;
+  const truncatedName =
+    rawName.length > SCHEMA_LIMITS.MAX_SNAPSHOT_NAME_LENGTH
+      ? `${rawName.slice(0, SCHEMA_LIMITS.MAX_SNAPSHOT_NAME_LENGTH - 3)}...`
+      : rawName;
+
   const snapshot: DBSchemaSnapshot = {
     id: uid('snap'),
-    name: name?.trim() || `v${current.snapshots.length + 1} Snapshot`,
+    name: truncatedName,
     timestamp: new Date().toISOString(),
     tables: clone(current.tables),
     relationships: clone(current.relationships),

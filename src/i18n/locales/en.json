@@ -136,15 +136,31 @@
       "backup": "Full ZIP Backup"
     },
     "backup": {
-      "title": "Export Full Backup Archive (ZIP)",
-      "desc": "Packages all your projects, documents, embedded images, file blobs, and settings into an offline ZIP archive.",
+      "title": "Export Backup Archive (ZIP)",
+      "desc": "Back up only the selected project (with its documents and attachments) or all projects together.",
+      "scopeSingle": "Single project",
+      "scopeAll": "All projects",
       "button": "Download ZIP"
     },
     "restore": {
       "title": "Restore from Backup Archive (ZIP)",
-      "desc": "Upload a previously exported .zip backup file to restore projects and binary attachments.",
-      "button": "Select ZIP File"
+      "desc": "Upload a .zip backup file to restore a single chosen project or all projects at once.",
+      "button": "Select ZIP File",
+      "selectProject": "Choose the project to restore from this backup:",
+      "restoreSelected": "Restore Selected",
+      "restoreAll": "Restore All",
+      "existsLocally": "Exists locally",
+      "cancel": "Cancel"
     }
+  },
+  "conflict": {
+    "title": "Project Already Exists",
+    "batchTitle": "{{count}} Projects Already Exist",
+    "description": "A project with ID \"{{id}}\" (\"{{name}}\") already exists in your local storage. What would you like to do?",
+    "batchDescription": "{{count}} projects in this backup already exist in your local storage. Your choice below will be applied once to all of them.",
+    "keepLocal": "Keep Local",
+    "replace": "Replace Local Project",
+    "importAsCopy": "Import as Copy"
   },
   "shortcuts": {
     "title": "Keyboard Shortcuts",

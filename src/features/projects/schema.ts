@@ -397,13 +397,41 @@ export function migrateProject(rawData: unknown, warningsOut?: string[]): Projec
       if (!docObj.content || typeof docObj.content !== 'object') return doc;
       const content = { ...(docObj.content as Record<string, unknown>) };
 
+      const normalizeTableColumns = (tableRaw: unknown, contextLabel: string): unknown => {
+        if (!tableRaw || typeof tableRaw !== 'object') return tableRaw;
+        const table = { ...(tableRaw as Record<string, unknown>) };
+        const tableName = typeof table.name === 'string' ? table.name : 'unnamed';
+        if (Array.isArray(table.columns)) {
+          let coercedCount = 0;
+          table.columns = table.columns.map((colRaw) => {
+            if (!colRaw || typeof colRaw !== 'object') return colRaw;
+            const col = { ...(colRaw as Record<string, unknown>) };
+            if (col.defaultValue !== undefined && col.defaultValue !== null && typeof col.defaultValue !== 'string') {
+              col.defaultValue = String(col.defaultValue);
+              coercedCount++;
+            } else if (col.defaultValue === null) {
+              delete col.defaultValue;
+              coercedCount++;
+            }
+            return col;
+          });
+          if (coercedCount > 0) {
+            warningsOut?.push(
+              `Repaired ${contextLabel} table "${tableName}": converted ${coercedCount} non-string defaultValue(s) to string.`
+            );
+          }
+        }
+        return table;
+      };
+
       if (Array.isArray(content.tables)) {
         const tableIds = new Set<string>();
         const columnIdsByTable = new Map<string, Set<string>>();
 
         content.tables = content.tables.map((tableRaw) => {
-          if (!tableRaw || typeof tableRaw !== 'object') return tableRaw;
-          const table = { ...(tableRaw as Record<string, unknown>) };
+          const normalizedRaw = normalizeTableColumns(tableRaw, 'schema');
+          if (!normalizedRaw || typeof normalizedRaw !== 'object') return normalizedRaw;
+          const table = { ...(normalizedRaw as Record<string, unknown>) };
           const tableId = typeof table.id === 'string' ? table.id : '';
           const tableName = typeof table.name === 'string' ? table.name : 'unnamed';
           tableIds.add(tableId);
@@ -510,6 +538,22 @@ export function migrateProject(rawData: unknown, warningsOut?: string[]): Projec
           });
         }
 
+        // 5. Snapshots self-healing (non-string defaultValue + >200 char snapshot names)
+        if (Array.isArray(content.snapshots)) {
+          content.snapshots = content.snapshots.map((snapRaw) => {
+            if (!snapRaw || typeof snapRaw !== 'object') return snapRaw;
+            const snap = { ...(snapRaw as Record<string, unknown>) };
+            if (typeof snap.name === 'string' && snap.name.length > 200) {
+              snap.name = `${snap.name.slice(0, 197)}...`;
+              warningsOut?.push('Repaired snapshot: truncated name exceeding 200 characters.');
+            }
+            if (Array.isArray(snap.tables)) {
+              snap.tables = snap.tables.map((t) => normalizeTableColumns(t, 'snapshot'));
+            }
+            return snap;
+          });
+        }
+
         return { ...docObj, content };
       }
       return doc;
@@ -519,10 +563,15 @@ export function migrateProject(rawData: unknown, warningsOut?: string[]): Projec
   // Parse and validate strictly against the Zod schema
   const parsed = ProjectSchema.safeParse(migrated);
   if (!parsed.success) {
-    const errorDetails = parsed.error.issues
-      .map((i) => `[${i.path.join('.')}] ${i.message}`)
-      .join(', ');
-    throw new Error(`Project validation failed: ${errorDetails}`);
+    const maxIssues = 20;
+    const displayedIssues = parsed.error.issues
+      .slice(0, maxIssues)
+      .map((i) => `[${i.path.join('.')}] ${i.message}`);
+    const remaining = parsed.error.issues.length - maxIssues;
+    if (remaining > 0) {
+      displayedIssues.push(`... and ${remaining} more validation issue(s).`);
+    }
+    throw new Error(`Project validation failed:\n${displayedIssues.join('\n')}`);
   }
 
   const integrityIssues = validateProjectIntegrity(parsed.data as Project);
